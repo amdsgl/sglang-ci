@@ -47,10 +47,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The dashboard moved to AMD-ROCm-Internal/sglang-ci (AMD's EMU enterprise),
-  # whose own Pages site is private. It renders a copy for this site's path to
-  # the public relay below after every deploy, so this mirrors the relay.
-  SOURCE_DASHBOARD_URL: https://michaelzhang-ai.github.io/sglang-ci-pages/
+  # ROCm/sglang-ci's own Pages site, rendered from its main branch.
+  SOURCE_DASHBOARD_URL: https://rocm.github.io/sglang-ci/
 
 jobs:
   # Deciding whether there is anything to publish is separated from publishing
@@ -81,6 +79,15 @@ jobs:
           fi
           echo "Source: ${SOURCE_DASHBOARD_URL}"
           echo "Mirror: ${mirror_url}"
+
+          # A push to main also starts GitHub's legacy branch build, which
+          # publishes the old site copy in main. It lands after this check, so
+          # a match here means nothing: always deploy over it.
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Push to main: deploying over the legacy branch build"
+            exit 0
+          fi
 
           # The source dispatches the moment its deploy step returns, but that
           # step reports success well before Pages serves the deploy: the
