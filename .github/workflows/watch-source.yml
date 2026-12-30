@@ -8,7 +8,7 @@ name: Watch Source
 # six hours a job may run, then starts its successor. GITHUB_TOKEN is allowed to
 # start workflow_dispatch runs, so no secret is involved.
 #
-# The cron is what restarts the chain if a run fails or is cancelled. While a
+# The cron is what restarts the chain if a run is cancelled. While a
 # watcher is running, a cron run just waits in the concurrency group.
 on:
   push:
@@ -41,7 +41,7 @@ jobs:
       POLL_SECONDS: 120
       # A sync normally lands in about two minutes. Leave a manifest that was
       # already dispatched alone for this long before trying it again.
-      RETRY_SECONDS: 1200
+      RETRY_SECONDS: 600
     steps:
       - name: Poll the source and start a sync when it changes
         run: |
@@ -56,24 +56,49 @@ jobs:
           sent=""
           sent_at=0
           while [ "$SECONDS" -lt "$WATCH_SECONDS" ]; do
-            # A failed read of either site is a blip: try again next time.
-            if source_sha="$(manifest_sha "$SOURCE_DASHBOARD_URL")" &&
-               mirror_sha="$(manifest_sha "$MIRROR_URL")" &&
-               [ "$source_sha" != "$mirror_sha" ] &&
-               { [ "$source_sha" != "$sent" ] || [ $((SECONDS - sent_at)) -ge "$RETRY_SECONDS" ]; }; then
-              if gh workflow run sync-dashboard.yml --ref main \
-                   -f manifest_sha256="$source_sha" \
-                   -f source_run="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"; then
-                echo "$(date -u +%H:%M:%SZ) started a sync for ${source_sha:0:12} (mirror has ${mirror_sha:0:12})"
-                sent="$source_sha"
-                sent_at="$SECONDS"
-              else
-                echo "::warning::Could not start Sync Dashboard; trying again in ${POLL_SECONDS}s"
+            # A failed read of the source is a blip: try again next time. An
+            # unreadable mirror manifest is not: main holds an old copy of the
+            # site without one, and a push here can publish it.
+            if source_sha="$(manifest_sha "$SOURCE_DASHBOARD_URL")"; then
+              mirror_sha="$(manifest_sha "$MIRROR_URL")" || mirror_sha=unreadable
+              if [ "$source_sha" != "$mirror_sha" ] &&
+                 { [ "$source_sha" != "$sent" ] || [ $((SECONDS - sent_at)) -ge "$RETRY_SECONDS" ]; }; then
+                # No manifest_sha256: this one is already being served, and
+                # naming it would make the sync wait 15 minutes for it if the
+                # source publishes again first.
+                if gh workflow run sync-dashboard.yml --ref main \
+                     -f source_run="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"; then
+                  echo "$(date -u +%H:%M:%SZ) started a sync for ${source_sha:0:12} (mirror has ${mirror_sha:0:12})"
+                  sent="$source_sha"
+                  sent_at="$SECONDS"
+                else
+                  echo "::warning::Could not start Sync Dashboard; trying again in ${POLL_SECONDS}s"
+                fi
               fi
             fi
             sleep "$POLL_SECONDS"
           done
 
-      # Only after a full watch: restarting on failure could spin.
+  # A separate job, so a lost runner or a failed watch still gets a successor.
+  next:
+    needs: watch
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Pause after a failed watch so failures cannot spin
+        if: needs.watch.result != 'success'
+        run: sleep 600
+
       - name: Start the next watcher
-        run: gh workflow run watch-source.yml --ref main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          for attempt in $(seq 1 10); do
+            gh workflow run watch-source.yml --ref main && exit 0
+            echo "Attempt ${attempt}/10 failed"
+            sleep 30
+          done
+          echo "::error::Could not start the next watcher; the cron will"
+          exit 1
