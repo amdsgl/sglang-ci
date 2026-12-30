@@ -1,0 +1,79 @@
+name: Watch Source
+
+# Starts Sync Dashboard within a few minutes of the source publishing.
+#
+# Sync Dashboard's own */15 cron fires only about five times a day here, and the
+# source cannot dispatch it without a token for this repo. So this polls from
+# inside: one job compares the two manifests every two minutes for most of the
+# six hours a job may run, then starts its successor. GITHUB_TOKEN is allowed to
+# start workflow_dispatch runs, so no secret is involved.
+#
+# The cron is what restarts the chain if a run fails or is cancelled. While a
+# watcher is running, a cron run just waits in the concurrency group.
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/watch-source.yml]
+  schedule:
+    - cron: '8,38 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+concurrency:
+  group: watch-source
+  cancel-in-progress: false
+
+env:
+  # Keep in step with sync-dashboard.yml.
+  SOURCE_DASHBOARD_URL: https://michaelzhang-ai.github.io/sglang-ci-pages/
+  MIRROR_URL: https://amdsgl.github.io/sglang-ci/
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      WATCH_SECONDS: 20400
+      POLL_SECONDS: 120
+      # A sync normally lands in about two minutes. Leave a manifest that was
+      # already dispatched alone for this long before trying it again.
+      RETRY_SECONDS: 1200
+    steps:
+      - name: Poll the source and start a sync when it changes
+        run: |
+          set -uo pipefail
+
+          manifest_sha() {
+            curl --fail --silent --show-error --location --max-time 30 \
+              "${1}site-manifest.json?watch=${GITHUB_RUN_ID}-${SECONDS}" |
+              sha256sum | cut -d' ' -f1
+          }
+
+          sent=""
+          sent_at=0
+          while [ "$SECONDS" -lt "$WATCH_SECONDS" ]; do
+            # A failed read of either site is a blip: try again next time.
+            if source_sha="$(manifest_sha "$SOURCE_DASHBOARD_URL")" &&
+               mirror_sha="$(manifest_sha "$MIRROR_URL")" &&
+               [ "$source_sha" != "$mirror_sha" ] &&
+               { [ "$source_sha" != "$sent" ] || [ $((SECONDS - sent_at)) -ge "$RETRY_SECONDS" ]; }; then
+              if gh workflow run sync-dashboard.yml --ref main \
+                   -f manifest_sha256="$source_sha" \
+                   -f source_run="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"; then
+                echo "$(date -u +%H:%M:%SZ) started a sync for ${source_sha:0:12} (mirror has ${mirror_sha:0:12})"
+                sent="$source_sha"
+                sent_at="$SECONDS"
+              else
+                echo "::warning::Could not start Sync Dashboard; trying again in ${POLL_SECONDS}s"
+              fi
+            fi
+            sleep "$POLL_SECONDS"
+          done
+
+      # Only after a full watch: restarting on failure could spin.
+      - name: Start the next watcher
+        run: gh workflow run watch-source.yml --ref main
